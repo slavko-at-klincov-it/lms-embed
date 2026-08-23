@@ -1,0 +1,245 @@
+#!/usr/bin/env node
+
+/**
+ * Load a verified GGUF embedding model through LM Studio's `lms` CLI.
+ *
+ * Some genuine embedding GGUFs are indexed by llmster as `llm`. This tool
+ * sets llmster's per-model `overrideDomainType` to `embedding`, restarts the
+ * daemon only when necessary, restores models that had been loaded before the
+ * restart, loads the embedding model, and validates /v1/embeddings.
+ *
+ * This uses an internal LM Studio setting. See README before using it.
+ */
+
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawnSync } = require("child_process");
+
+const LM_STUDIO_DIR = process.env.LMS_EMBED_LM_STUDIO_DIR || path.join(os.homedir(), ".lmstudio");
+const MODEL_DATA_PATH = process.env.LMS_EMBED_MODEL_DATA_PATH || path.join(LM_STUDIO_DIR, ".internal", "model-data.json");
+const MODEL_INDEX_PATH = process.env.LMS_EMBED_MODEL_INDEX_PATH || path.join(LM_STUDIO_DIR, ".internal", "model-index-cache.json");
+const LM_SERVER = (process.env.LMS_EMBED_SERVER || "http://127.0.0.1:1234").replace(/\/$/, "");
+
+const usage = () => {
+  console.log(`
+Usage:
+  lms-embed load <model-key> --identifier <api-name> [--confirm-embedding]
+
+Examples:
+  lms-embed load dinghy-law-4b-v1 --identifier dinghy-law
+  lms-embed load another-embedder --identifier policy-embed --confirm-embedding
+
+For an unknown model that lms currently shows under LLM, the explicit
+--confirm-embedding flag is required. Use it only after verifying in the
+model card that the downloaded file is an embedding model, not a chat model.
+`);
+};
+
+const fail = (message) => {
+  console.error(`lms-embed: ${message}`);
+  process.exit(1);
+};
+
+const run = (args) => {
+  const result = spawnSync("lms", args, { encoding: "utf8" });
+  if (result.error) fail(`could not run lms: ${result.error.message}`);
+  if (result.status !== 0) fail(result.stderr || result.stdout || `lms ${args.join(" ")} failed`);
+  return result.stdout;
+};
+
+const readJsonCommand = (args) => {
+  try {
+    return JSON.parse(run(args));
+  } catch (error) {
+    fail(`invalid JSON from lms ${args.join(" ")}: ${error.message}`);
+  }
+};
+
+const stripEmbeddingPrefix = (value) => value.replace(/^text-embedding-/i, "");
+
+const modelMatches = (model, requested) => {
+  const target = requested.toLowerCase();
+  const candidates = [
+    model.modelKey,
+    stripEmbeddingPrefix(model.modelKey || ""),
+    model.indexedModelIdentifier,
+    model.path,
+  ]
+    .filter(Boolean)
+    .map((value) => value.toLowerCase());
+  return candidates.includes(target);
+};
+
+const resolveModel = (requested) => {
+  const matches = readJsonCommand(["ls", "--json"]).filter((model) => modelMatches(model, requested));
+  if (matches.length === 0) {
+    fail(`model '${requested}' was not found. Run 'lms get ...' first, then inspect 'lms ls --json'.`);
+  }
+  if (matches.length > 1) {
+    fail(`model '${requested}' is ambiguous. Use one of: ${matches.map((model) => model.modelKey).join(", ")}`);
+  }
+  return matches[0];
+};
+
+// Locally verified during development. All other LLM-classified models require
+// an explicit --confirm-embedding acknowledgement from the caller.
+const knownEmbeddingModel = (model) =>
+  model.indexedModelIdentifier ===
+  "Hanno-Labs/dinghy-law-4b-v1-gguf/dinghy-law-4b-v1-Q6_K.gguf";
+
+const setEmbeddingOverride = (model) => {
+  if (!fs.existsSync(MODEL_DATA_PATH)) {
+    fail(`LM Studio model data not found: ${MODEL_DATA_PATH}`);
+  }
+
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(MODEL_DATA_PATH, "utf8"));
+  } catch (error) {
+    fail(`cannot read ${MODEL_DATA_PATH}: ${error.message}`);
+  }
+  if (!Array.isArray(data.json)) fail("unexpected model-data.json format; no change was made");
+
+  let entry = data.json.find(([key]) => key === model.indexedModelIdentifier);
+  if (!entry) {
+    entry = [model.indexedModelIdentifier, {}];
+    data.json.push(entry);
+  }
+
+  if (entry[1].overrideDomainType === "embedding") return false;
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const backupPath = `${MODEL_DATA_PATH}.before-lms-embed-${stamp}.bak`;
+  fs.copyFileSync(MODEL_DATA_PATH, backupPath);
+  entry[1].overrideDomainType = "embedding";
+  fs.writeFileSync(MODEL_DATA_PATH, JSON.stringify(data));
+  console.log(`Set overrideDomainType=embedding for ${model.indexedModelIdentifier}`);
+  console.log(`Backup: ${backupPath}`);
+  return true;
+};
+
+const expectedEmbeddingDimensions = (model) => {
+  if (!fs.existsSync(MODEL_INDEX_PATH)) return undefined;
+  try {
+    const index = JSON.parse(fs.readFileSync(MODEL_INDEX_PATH, "utf8"));
+    const entry = index.models?.find(
+      (candidate) => candidate.indexedModelIdentifier === model.indexedModelIdentifier
+    );
+    const dimensions = entry?.metadata?.gguf?.embeddingLength;
+    return Number.isInteger(dimensions) && dimensions > 0 ? dimensions : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const loadModel = (model, identifier) => {
+  const args = ["load", model.modelKey, "--identifier", identifier, "-y"];
+  if (Number.isInteger(model.contextLength) && model.contextLength > 0) {
+    args.push("--context-length", String(model.contextLength));
+  }
+  run(args);
+};
+
+const restoreOtherLoadedModels = (previouslyLoaded, targetIndexedIdentifier) => {
+  for (const model of previouslyLoaded) {
+    if (model.indexedModelIdentifier === targetIndexedIdentifier || !model.identifier) continue;
+    const args = ["load", model.modelKey, "--identifier", model.identifier, "-y"];
+    if (Number.isInteger(model.contextLength) && model.contextLength > 0) {
+      args.push("--context-length", String(model.contextLength));
+    }
+    console.log(`Restoring ${model.identifier} ...`);
+    run(args);
+  }
+};
+
+const validateEmbedding = async (identifier, expectedDimensions) => {
+  let response;
+  try {
+    response = await fetch(`${LM_SERVER}/v1/embeddings`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: identifier, input: "lms-embed health check" }),
+    });
+  } catch (error) {
+    fail(`could not reach ${LM_SERVER}/v1/embeddings: ${error.message}`);
+  }
+  if (!response.ok) fail(`embedding test failed: ${response.status} ${await response.text()}`);
+
+  const payload = await response.json();
+  const vector = payload?.data?.[0]?.embedding;
+  if (!Array.isArray(vector) || vector.length === 0 || !vector.every(Number.isFinite)) {
+    fail("embedding test returned no valid numeric vector");
+  }
+  const norm = Math.hypot(...vector);
+  if (expectedDimensions && vector.length !== expectedDimensions) {
+    fail(`embedding test returned ${vector.length} dimensions; expected ${expectedDimensions}`);
+  }
+  if (Math.abs(norm - 1) > 0.01) fail(`embedding test returned non-normalized vector (L2 norm ${norm})`);
+  console.log(`Ready: ${identifier} (${vector.length} dimensions, L2 norm ${norm.toFixed(6)})`);
+};
+
+const parseLoadArguments = (args) => {
+  const model = args[0];
+  let identifier;
+  let confirmEmbedding = false;
+  for (let index = 1; index < args.length; index += 1) {
+    if (args[index] === "--identifier") identifier = args[++index];
+    else if (args[index] === "--confirm-embedding") confirmEmbedding = true;
+    else fail(`unknown argument '${args[index]}'`);
+  }
+  if (!model || !identifier) {
+    usage();
+    process.exit(1);
+  }
+  return { model, identifier, confirmEmbedding };
+};
+
+const main = async () => {
+  const [command, ...args] = process.argv.slice(2);
+  if (["help", "--help", "-h", undefined].includes(command)) {
+    usage();
+    return;
+  }
+  if (command !== "load") {
+    usage();
+    fail(`unsupported command '${command}'`);
+  }
+
+  const { model: requested, identifier, confirmEmbedding } = parseLoadArguments(args);
+  let model = resolveModel(requested);
+
+  if (model.type !== "embedding" && !knownEmbeddingModel(model) && !confirmEmbedding) {
+    fail(
+      `refusing to override '${model.modelKey}' because it is not locally verified as an embedding model. ` +
+        "Read its model card, then rerun with --confirm-embedding."
+    );
+  }
+
+  if (model.type !== "embedding") {
+    const alreadyLoaded = readJsonCommand(["ps", "--json"]);
+    const changed = setEmbeddingOverride(model);
+    if (changed) {
+      console.log("Restarting llmster so it re-indexes the model as an embedding model ...");
+      run(["daemon", "down"]);
+      run(["daemon", "up"]);
+      run(["server", "start"]);
+      model = resolveModel(requested);
+      if (model.type !== "embedding") {
+        fail("override did not produce an embedding model; restore the printed backup if needed");
+      }
+      restoreOtherLoadedModels(alreadyLoaded, model.indexedModelIdentifier);
+    }
+  }
+
+  const loaded = readJsonCommand(["ps", "--json"]);
+  const existing = loaded.find((item) => item.identifier === identifier);
+  if (existing?.type !== "embedding" || existing?.indexedModelIdentifier !== model.indexedModelIdentifier) {
+    console.log(`Loading ${model.modelKey} as ${identifier} ...`);
+    loadModel(model, identifier);
+  }
+
+  await validateEmbedding(identifier, expectedEmbeddingDimensions(model));
+};
+
+main().catch((error) => fail(error.stack || error.message));
